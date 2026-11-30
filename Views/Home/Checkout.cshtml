@@ -762,67 +762,110 @@
             let shouldResumeYoloAfterBarcode = false;
 
             // ================= LIVE AUTO-ADD/REMOVE LOGIC (SYNC) =================
-            async function processLiveAutoAdd(yoloCounts) {
-                for (const [itemName, quantityInFrame] of Object.entries(yoloCounts)) {
-                    if (!priceCache[itemName]) {
-                        try {
-                            const response = await fetch(`/Home/GetProductDetails?productName=${encodeURIComponent(itemName)}`);
-                            if (response.ok) {
-                                const data = await response.json();
-                                if (data.success && data.price !== undefined) {
-                                    priceCache[itemName] = data;
-                                } else {
-                                    priceCache[itemName] = { notFound: true };
-                                }
-                            } else {
-                                priceCache[itemName] = { notFound: true };
-                            }
-                        } catch (e) { priceCache[itemName] = { notFound: true }; }
-                    }
+            const scanCooldowns = {};
+            const COOLDOWN_MS = 4000;
 
-                    const prod = priceCache[itemName];
-                    if (prod && !prod.notFound) {
-                        const cartItem = manualItems.find(i => i.name === prod.name);
+            function lockYoloItem(rawClassName, displayName, price, qtyToAdd, maxStock, isAgeRestricted = false, expirationDate = null, isExpiringSoon = false) {
+                const existing = manualItems.find(i => i.name.toLowerCase() === displayName.toLowerCase());
+                const currentQty = existing ? existing.qty : 0;
 
-                        if (cartItem) {
-                            if (!cartItem.isLocked) {
-                                const targetQty = Math.min(quantityInFrame, prod.stock);
-                                if (cartItem.qty !== targetQty) {
-                                    if (targetQty > cartItem.qty) playBeepSound();
-                                    cartItem.qty = targetQty;
-                                }
-                            }
-                        } else {
-                            const targetQty = Math.min(quantityInFrame, prod.stock);
-                            if (targetQty > 0) {
-                                playBeepSound();
-                                manualItems.push({
-                                    name: prod.name,
-                                    price: prod.price,
-                                    qty: targetQty,
-                                    stock: prod.stock,
-                                    isAgeRestricted: prod.isAgeRestricted === true || prod.isAgeRestricted === 1,
-                                    isLocked: false
-                                });
-                            }
-                        }
+                if (currentQty + qtyToAdd > maxStock) {
+                    if (!Swal.isVisible()) {
+                        Swal.fire({
+                            icon: 'warning',
+                            title: 'Inventory Limit Reached',
+                            text: `The store only has ${maxStock} unit(s) of "${displayName}" left in stock.`,
+                            confirmButtonColor: '#1162a3'
+                        });
                     }
+                    return;
                 }
 
-                for (let i = manualItems.length - 1; i >= 0; i--) {
-                    const item = manualItems[i];
-                    if (!item.isLocked) {
-                        let isSeenByYolo = false;
-                        for (const [yoloName, yoloQty] of Object.entries(yoloCounts)) {
-                            if (priceCache[yoloName] && priceCache[yoloName].name === item.name) {
-                                isSeenByYolo = true;
-                                break;
-                            }
-                        }
+                if (existing) {
+                    existing.qty += qtyToAdd;
+                    existing.stock = maxStock;
+                    existing.price = parseFloat(price);
+                    existing.expirationDate = expirationDate || existing.expirationDate;
+                    existing.isExpiringSoon = isExpiringSoon || existing.isExpiringSoon;
+                } else {
+                    manualItems.push({
+                        name: displayName,
+                        price: parseFloat(price),
+                        qty: qtyToAdd,
+                        stock: maxStock,
+                        isAgeRestricted: isAgeRestricted,
+                        expirationDate: expirationDate || null,
+                        isExpiringSoon: isExpiringSoon === true,
+                        isLocked: false // Starts as Auto-Syncing so Lock All / individual lock works
+                    });
+                }
+            }
 
-                        if (!isSeenByYolo) {
-                            manualItems.splice(i, 1);
+            // Process Live Auto Add
+            async function processLiveAutoAdd(yoloCounts) {
+                const now = Date.now();
+
+                for (const [itemName, quantityInFrame] of Object.entries(yoloCounts)) {
+                    if (scanCooldowns[itemName] && (now - scanCooldowns[itemName] < COOLDOWN_MS)) {
+                        continue;
+                    }
+
+                    try {
+                        const response = await fetch(`/Home/GetProductDetails?productName=${encodeURIComponent(itemName)}`);
+                        if (response.ok) {
+                            const data = await response.json();
+
+                            if (data.success === false || data.price === undefined) {
+                                continue;
+                            }
+
+                            // Set cooldown immediately so out-of-stock / expired alerts don't spam every 100ms
+                            scanCooldowns[itemName] = now;
+
+                            if (data.isExpired) {
+                                if (!Swal.isVisible()) {
+                                    Swal.fire({
+                                        icon: 'error',
+                                        title: 'Expired Product Detected',
+                                        text: data.message || `${data.name || itemName} is expired and cannot be sold.`,
+                                        confirmButtonColor: '#1162a3'
+                                    });
+                                }
+                                continue;
+                            }
+
+                            if ((data.stock || 0) <= 0) {
+                                if (!Swal.isVisible()) {
+                                    Swal.fire({
+                                        icon: 'warning',
+                                        title: 'Out of Stock',
+                                        text: `There are no ${data.name || itemName} left in inventory.`,
+                                        confirmButtonColor: '#1162a3'
+                                    });
+                                }
+                                continue;
+                            }
+
+                            const officialName = data.name || itemName;
+                            const price = parseFloat(data.price);
+                            const maxStock = parseInt(data.stock, 10);
+                            const isAgeRestricted = data.isAgeRestricted === true || data.isAgeRestricted === 1;
+
+                            lockYoloItem(
+                                itemName,
+                                officialName,
+                                price,
+                                quantityInFrame,
+                                maxStock,
+                                isAgeRestricted,
+                                data.expirationDate || null,
+                                data.isExpiringSoon === true
+                            );
+
+                            playBeepSound();
                         }
+                    } catch (err) {
+                        console.error("Auto-add lookup failed:", err);
                     }
                 }
             }
@@ -898,6 +941,16 @@
 
                     const alreadyInCart = manualItems.some(i => i.name.toLowerCase() === product.name.toLowerCase());
                     if (alreadyInCart) return;
+
+                    if (product.isExpired) {
+                        Swal.fire({
+                            icon: 'error',
+                            title: 'Expired Product',
+                            text: product.message || 'This item is expired and cannot be sold.',
+                            confirmButtonColor: '#1162a3'
+                        });
+                        return;
+                    }
 
                     if (product.stock <= 0) {
                         Swal.fire({
@@ -1261,6 +1314,16 @@
                         if (dbResponse.ok) {
                             const product = await dbResponse.json();
 
+                            if (product.isExpired) {
+                                Swal.fire({
+                                    icon: 'error',
+                                    title: 'Expired Product',
+                                    text: product.message || 'This item is expired and cannot be sold.',
+                                    confirmButtonColor: '#1162a3'
+                                });
+                                return;
+                            }
+
                             if (product.success === false || product.price === undefined) {
                                 Swal.fire({
                                     icon: 'error',
@@ -1292,28 +1355,33 @@
                                 existing.price = product.price;
                             }
 
-                            if (currentQty + 1 > product.stock) {
-                                Swal.fire({
-                                    icon: 'warning',
-                                    title: 'Stock Limit Reached',
-                                    text: `Cannot add more ${product.name}. Store inventory limit is ${product.stock}.`,
-                                    confirmButtonColor: '#1162a3'
-                                });
+                        if (currentQty + 1 > product.stock) {
+                            Swal.fire({
+                                icon: 'warning',
+                                title: 'Stock Limit Reached',
+                                text: `Cannot add more ${product.name}. Store inventory limit is ${product.stock}.`,
+                                confirmButtonColor: '#1162a3'
+                            });
+                        } else {
+                            if (existing) {
+                                existing.qty += 1;
+                                existing.stock = product.stock;
+                                existing.price = product.price;
+                                existing.expirationDate = product.expirationDate || existing.expirationDate;
+                                existing.isExpiringSoon = product.isExpiringSoon || existing.isExpiringSoon;
                             } else {
-                                if (existing) {
-                                    existing.qty++;
-                                    existing.isLocked = true;
-                                } else {
-                                    manualItems.push({
-                                        name: product.name,
-                                        price: product.price,
-                                        qty: 1,
-                                        stock: product.stock,
-                                        isAgeRestricted: product.isAgeRestricted === true || product.isAgeRestricted === 1,
-                                        isLocked: true
-                                    });
-                                }
+                                manualItems.push({
+                                    name: product.name,
+                                    price: parseFloat(product.price),
+                                    qty: 1,
+                                    stock: product.stock,
+                                    isAgeRestricted: product.isAgeRestricted === true || product.isAgeRestricted === 1,
+                                    expirationDate: product.expirationDate || null,
+                                    isExpiringSoon: product.isExpiringSoon === true,
+                                    isLocked: true
+                                });
                             }
+                        }
 
                             productSearchInput.value = "";
                             productSearchResults.style.display = "none";
@@ -1583,7 +1651,20 @@
                             fetch(`/Home/GetProductDetails?productName=${encodeURIComponent(detected.name)}`)
                                 .then(res => res.json())
                                 .then(prod => {
-                                    if (prod.success === false || prod.price === undefined) {
+                                    if (prod.isExpired) {
+                                        priceCache[detected.name] = prod;
+                                        if (!scanCooldowns[detected.name] || (Date.now() - scanCooldowns[detected.name] >= COOLDOWN_MS)) {
+                                            scanCooldowns[detected.name] = Date.now();
+                                            if (!Swal.isVisible()) {
+                                                Swal.fire({
+                                                    icon: 'error',
+                                                    title: 'Expired Product Detected',
+                                                    text: prod.message || `${prod.name || detected.name} is expired and cannot be sold.`,
+                                                    confirmButtonColor: '#1162a3'
+                                                });
+                                            }
+                                        }
+                                    } else if (prod.success === false || prod.price === undefined) {
                                         priceCache[detected.name] = { notFound: true };
                                     } else {
                                         priceCache[detected.name] = prod;
@@ -1687,6 +1768,12 @@
                         ? `<span class="badge bg-success-subtle text-success border border-success-subtle rounded-pill ms-1" style="font-size: 9px;"><i class="fa-solid fa-lock"></i> Locked</span>`
                         : `<span class="badge bg-primary-subtle text-primary border border-primary-subtle rounded-pill ms-1" style="font-size: 9px;"><i class="fa-solid fa-video"></i> Auto-Syncing</span>`;
 
+                    const expBadgeHtml = item.isExpiringSoon
+                        ? `<span class="badge bg-warning text-dark rounded-pill ms-1" style="font-size: 9px;" title="Expires on ${escapeHtml(item.expirationDate)}">
+                               <i class="fa-solid fa-clock me-1"></i>Exp: ${escapeHtml(item.expirationDate)}
+                           </span>`
+                        : ``;
+
                     const lockIcon = item.isLocked ? "fa-lock" : "fa-lock-open";
                     const lockBtnClass = item.isLocked ? "btn-success bg-success-subtle border-success" : "btn-outline-secondary";
                     const lockTitle = item.isLocked ? "Unlock Auto-Sync" : "Lock Product";
@@ -1697,6 +1784,7 @@
                                 ${escapeHtml(item.name)}
                                 ${sourceBadgeHtml}
                                 ${ageBadgeHtml}
+                                ${expBadgeHtml}
                             </td>
                             <td class="text-center fw-bold">${item.qty}</td>
                             <td class="text-end text-muted small text-nowrap">₱${item.price.toFixed(2)}</td>
@@ -1914,15 +2002,17 @@
 
             @if (TempData["ErrorMessage"] != null)
             {
-                <text>
-                Swal.fire({
-                    icon: 'warning',
-                    title: 'Notice',
-                    text: @Html.Raw(Json.Serialize(TempData["ErrorMessage"])),
-                    confirmButtonColor: '#1162a3'
-                });
-                </text>
+                    <text>
+                    Swal.fire({
+                        icon: 'warning',
+                        title: 'Notice',
+                        text: @Html.Raw(Json.Serialize(TempData["ErrorMessage"])),
+                        confirmButtonColor: '#1162a3'
+                    });
+                    </text>
             }
+
+            buildCartAndRender();
         });
 
         window.addEventListener('load', () => {

@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Security.Claims;
 using System.Text.Json;
 using System.Text;
@@ -150,6 +150,9 @@ namespace SmartScan.Controllers
                 return RedirectToAction("Unassigned", "Home");
             }
 
+            // Check for store credit transactions due tomorrow and create Alert Type 11 if needed
+            await CheckAndCreateUpcomingDueDateAlertsAsync(new[] { staffAssignment.RetailId });
+
             ViewData["HeaderTitle"] = staffAssignment.Retail.RetailName;
             return View();
         }
@@ -217,59 +220,82 @@ namespace SmartScan.Controllers
         public async Task<IActionResult> GetProductDetails(string productName)
         {
             if (string.IsNullOrWhiteSpace(productName))
-                return Json(new { success = false, message = "Empty query." });
+            {
+                return Json(new { success = false, message = "Product identifier required." });
+            }
+
+            productName = productName.Trim();
+            string normalizedName = productName.ToLower().Replace(" ", "_");
+            string rawLower = productName.ToLower();
 
             var currentUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
             var staffAssignment = await _context.RetailStaffs
-                .AsNoTracking()
                 .FirstOrDefaultAsync(rs => rs.StaffId == currentUserId && rs.StatusId == 1);
 
-            int currentRetailId = staffAssignment?.RetailId ?? 0;
-            if (currentRetailId == 0)
-                return Json(new { success = false, message = "Cashier is not assigned to a retail store." });
-
-            string cleanQuery = productName.Trim().ToLower();
-
-            // Try EXACT match on ProductName or Barcode within this store's inventory first
-            var matchingInventories = await _context.Inventories
-                .AsNoTracking()
-                .Include(i => i.Product)
-                .Where(i => i.RetailId == currentRetailId &&
-                            i.Product != null &&
-                            (i.Product.ProductName.ToLower() == cleanQuery ||
-                             (i.Product.Barcode != null && i.Product.Barcode.ToLower() == cleanQuery)))
-                .ToListAsync();
-
-            // Fallback to partial match ONLY if no exact match exists
-            if (!matchingInventories.Any())
+            if (staffAssignment == null)
             {
-                matchingInventories = await _context.Inventories
-                    .AsNoTracking()
-                    .Include(i => i.Product)
-                    .Where(i => i.RetailId == currentRetailId &&
-                                i.Product != null &&
-                                (i.Product.ProductName.ToLower().Contains(cleanQuery) ||
-                                 (i.Product.Barcode != null && i.Product.Barcode.ToLower().Contains(cleanQuery))))
-                    .ToListAsync();
+                return Json(new { success = false, message = "Cashier is not assigned to an active retail store." });
             }
 
-            if (!matchingInventories.Any())
-                return Json(new { success = false, message = "Product not found in this store's inventory." });
+            int currentRetailId = staffAssignment.RetailId;
+            var today = DateOnly.FromDateTime(PhilippineNow);
 
-            var targetProductId = matchingInventories.First().ProductId;
-            var productRows = matchingInventories.Where(i => i.ProductId == targetProductId).ToList();
-            var primary = productRows.First();
+            // 1. Exact Barcode match first, then ProductName match
+            var product = await _context.Products
+                .FirstOrDefaultAsync(p =>
+                    (!string.IsNullOrEmpty(p.Barcode) && p.Barcode == productName) ||
+                    p.ProductName.ToLower() == rawLower ||
+                    p.ProductName.ToLower() == normalizedName);
 
+            if (product == null)
+            {
+                return Json(new { success = false, message = "Product not found." });
+            }
+
+            // 2. Fetch non-expired batches for this store ordered earliest-expiration first (FEFO)
+            var validBatches = await _context.Inventories
+                .Where(i => i.ProductId == product.ProductId
+                         && i.RetailId == currentRetailId
+                         && i.Stock > 0
+                         && (i.ExpirationDate == null || i.ExpirationDate >= today))
+                .OrderBy(i => i.ExpirationDate == null) // Dated batches prioritized over non-expiring
+                .ThenBy(i => i.ExpirationDate)
+                .ToListAsync();
+
+            // 3. Check if stock exists ONLY in expired batches
+            bool hasOnlyExpiredStock = !validBatches.Any() && await _context.Inventories
+                .AnyAsync(i => i.ProductId == product.ProductId
+                            && i.RetailId == currentRetailId
+                            && i.Stock > 0
+                            && i.ExpirationDate < today);
+
+            if (hasOnlyExpiredStock)
+            {
+                return Json(new
+                {
+                    success = false,
+                    isExpired = true,
+                    message = $"\"{product.ProductName}\" in inventory is EXPIRED and cannot be sold."
+                });
+            }
+
+            var nextBatch = validBatches.FirstOrDefault();
+            int totalValidStock = validBatches.Sum(b => b.Stock);
+            bool isExpiringSoon = nextBatch?.ExpirationDate != null
+                                  && nextBatch.ExpirationDate <= today.AddDays(7);
 
             return Json(new
             {
                 success = true,
-                productId = primary.ProductId,
-                name = primary.Product!.ProductName,
-                barcode = primary.Product.Barcode,
-                price = primary.LocalPrice > 0 ? primary.LocalPrice : primary.Product.Price,
-                stock = productRows.Sum(r => r.Stock),
-                isAgeRestricted = primary.Product.IsAgeRestricted
+                productId = product.ProductId,
+                name = product.ProductName,
+                barcode = product.Barcode,
+                price = nextBatch?.LocalPrice ?? product.Price,
+                stock = totalValidStock,
+                isAgeRestricted = product.IsAgeRestricted,
+                expirationDate = nextBatch?.ExpirationDate?.ToString("MMM dd, yyyy"),
+                isExpiringSoon = isExpiringSoon,
+                imageUrl = product.ProductImage ?? "/images/default-product.png"
             });
         }
 
@@ -725,13 +751,17 @@ namespace SmartScan.Controllers
             if (string.IsNullOrEmpty(currentUserId))
                 return Json(new { success = false, message = "Session expired. Please log in again." });
 
-            var retailStaff = await _context.RetailStaffs.FirstOrDefaultAsync(rs => rs.StaffId == currentUserId && rs.StatusId == 1);
+            var retailStaff = await _context.RetailStaffs
+                .Include(rs => rs.Retail)
+                .FirstOrDefaultAsync(rs => rs.StaffId == currentUserId && rs.StatusId == 1);
             if (retailStaff == null)
                 return Json(new { success = false, message = "Error: Your account is not assigned to a retail store." });
 
             int currentRetailId = retailStaff.RetailId;
             int currentRetailStaffId = retailStaff.RetailStaffId;
             int? actualCustomerId = request.CustomerId > 0 ? request.CustomerId : null;
+            string storeName = retailStaff.Retail?.RetailName ?? "SmartScan Retail";
+            string cashierName = User.Identity?.Name ?? "Cashier";
 
             bool isSettlingDebt = request.DebtTransactionIds != null && request.DebtTransactionIds.Any();
             string receiptNum = "TX" + PhilippineNow.ToString("HHmmssff");
@@ -762,11 +792,16 @@ namespace SmartScan.Controllers
                         _context.Transactions.Update(tx);
                     }
 
+                    string settledCustomerName = !string.IsNullOrWhiteSpace(request.CustomerName)
+                        ? request.CustomerName.Trim()
+                        : "A customer";
+
                     if (actualCustomerId.HasValue)
                     {
                         var customer = await _context.Customers.FindAsync(actualCustomerId.Value);
                         if (customer != null)
                         {
+                            settledCustomerName = customer.FullName;
                             customer.CurrentDebt = Math.Max(0, customer.CurrentDebt - request.Total);
 
                             if (customer.CurrentDebt == 0)
@@ -777,6 +812,18 @@ namespace SmartScan.Controllers
                             _context.Customers.Update(customer);
                         }
                     }
+
+                    // Create Security Alert (AlertTypeId = 10) with store, cashier, and Customers/Index link
+                    string customersIndexUrl = Url.Action("Index", "Customers") ?? "/Customers/Index";
+
+                    _context.SecurityAlerts.Add(new SecurityAlert
+                    {
+                        AlertTypeId = 10,
+                        Description = $"Debt Settled at {storeName}: {settledCustomerName} paid their debt of ₱{request.Total:N2} via {request.PaymentMethod} (Processed by Cashier: {cashierName}).",
+                        CreatedAt = PhilippineNow,
+                        RetailId = currentRetailId,
+                        ActionUrl = customersIndexUrl
+                    });
 
                     await _context.SaveChangesAsync();
                     await dbTransaction.CommitAsync();
@@ -829,15 +876,35 @@ namespace SmartScan.Controllers
                 var depletedProducts = new List<string>();
                 const int LOW_STOCK_THRESHOLD = 5;
                 DateTime todayStart = PhilippineNow.Date;
+                var todayDate = DateOnly.FromDateTime(PhilippineNow);
 
                 foreach (var item in request.Items)
                 {
                     string normalizedItemName = item.Name.Trim().ToLower().Replace(" ", "_");
                     string rawItemLower = item.Name.Trim().ToLower();
 
-                    var product = await _context.Products.FirstAsync(p =>
+                    var product = await _context.Products.FirstOrDefaultAsync(p =>
                         p.ProductName.ToLower() == normalizedItemName ||
                         p.ProductName.ToLower() == rawItemLower);
+
+                    if (product == null)
+                        throw new Exception($"Product '{item.Name}' not found in database.");
+
+                    // Fetch all non-expired batches with stock, ordered by earliest expiration first (FEFO)
+                    var validBatches = await _context.Inventories
+                        .Where(i => i.ProductId == product.ProductId
+                                 && i.RetailId == currentRetailId
+                                 && i.Stock > 0
+                                 && (i.ExpirationDate == null || i.ExpirationDate >= todayDate))
+                        .OrderBy(i => i.ExpirationDate == null)
+                        .ThenBy(i => i.ExpirationDate)
+                        .ToListAsync();
+
+                    int totalAvailableBeforeSale = validBatches.Sum(b => b.Stock);
+                    if (totalAvailableBeforeSale < item.Qty)
+                    {
+                        throw new Exception($"Insufficient non-expired stock for '{product.ProductName}'. Available: {totalAvailableBeforeSale}.");
+                    }
 
                     var txItem = new TransactionItem
                     {
@@ -848,16 +915,23 @@ namespace SmartScan.Controllers
                     };
                     _context.TransactionItems.Add(txItem);
 
-                    var inventory = await _context.Inventories.FirstAsync(i =>
-                        i.ProductId == product.ProductId && i.RetailId == currentRetailId);
-
-                    int oldStock = inventory.Stock;
-                    inventory.Stock -= item.Qty;
-                    _context.Inventories.Update(inventory);
-
-                    if (inventory.Stock <= 0 && oldStock > 0)
+                    // Deduct requested quantity across batches using FEFO
+                    int remainingToDeduct = item.Qty;
+                    foreach (var batch in validBatches)
                     {
-                        // Always alert when stock hits 0 (AlertTypeId = 5)
+                        if (remainingToDeduct <= 0) break;
+
+                        int deductFromBatch = Math.Min(batch.Stock, remainingToDeduct);
+                        batch.Stock -= deductFromBatch;
+                        remainingToDeduct -= deductFromBatch;
+                        _context.Inventories.Update(batch);
+                    }
+
+                    int totalRemainingAfterSale = totalAvailableBeforeSale - item.Qty;
+
+                    // Security Alert checks based on total valid stock remaining for this product
+                    if (totalRemainingAfterSale <= 0 && totalAvailableBeforeSale > 0)
+                    {
                         bool alreadyDepletedToday = await _context.SecurityAlerts.AnyAsync(a =>
                             a.RetailId == currentRetailId &&
                             a.AlertTypeId == 5 &&
@@ -869,10 +943,9 @@ namespace SmartScan.Controllers
                             depletedProducts.Add(product.ProductName);
                         }
                     }
-                    else if (inventory.Stock > 0 && inventory.Stock < LOW_STOCK_THRESHOLD)
+                    else if (totalRemainingAfterSale > 0 && totalRemainingAfterSale <= LOW_STOCK_THRESHOLD)
                     {
-                        // Trigger if stock crossed below 5 OR if no Low Stock alert was already logged today for this product
-                        bool crossedThreshold = oldStock >= LOW_STOCK_THRESHOLD;
+                        bool crossedThreshold = totalAvailableBeforeSale > LOW_STOCK_THRESHOLD;
                         bool alreadyAlertedToday = await _context.SecurityAlerts.AnyAsync(a =>
                             a.RetailId == currentRetailId &&
                             a.AlertTypeId == 4 &&
@@ -1260,6 +1333,73 @@ namespace SmartScan.Controllers
                 normB += (double)vB[i] * vB[i];
             }
             return normA == 0.0 || normB == 0.0 ? 0.0 : sum / (Math.Sqrt(normA) * Math.Sqrt(normB));
+        }
+
+        private async Task CheckAndCreateUpcomingDueDateAlertsAsync(IEnumerable<int> retailIds)
+        {
+            var targetRetailIds = retailIds.Distinct().ToList();
+            if (!targetRetailIds.Any()) return;
+
+            DateTime phNow = DateTime.UtcNow.AddHours(8);
+            DateOnly tomorrow = DateOnly.FromDateTime(phNow.AddDays(1));
+            DateTime todayStart = phNow.Date;
+
+            // Find all unpaid Store Credit transactions (PaymentMethodId = 4, StatusId = 4) due tomorrow
+            var dueTomorrowTxs = await _context.Transactions
+                .Include(t => t.Customer)
+                .Include(t => t.Retail)
+                .Where(t => targetRetailIds.Contains(t.RetailId)
+                         && t.PaymentMethodId == 4
+                         && t.StatusId == 4
+                         && t.CustomerId != null
+                         && t.Customer != null
+                         && t.Customer.RetailId == t.RetailId
+                         && t.DueDate == tomorrow)
+                .ToListAsync();
+
+            if (!dueTomorrowTxs.Any()) return;
+
+            // Fetch today's existing Type 11 alerts for these stores to avoid duplicates on page refresh
+            var existingAlertsToday = await _context.SecurityAlerts
+                .AsNoTracking()
+                .Where(a => a.AlertTypeId == 11
+                         && a.RetailId.HasValue
+                         && targetRetailIds.Contains(a.RetailId.Value)
+                         && a.CreatedAt >= todayStart)
+                .Select(a => new { a.RetailId, a.ActionUrl })
+                .ToListAsync();
+
+            bool addedAny = false;
+
+            foreach (var tx in dueTomorrowTxs)
+            {
+                string detailsUrl = Url.Action("Details", "Transactions", new { id = tx.TransactionId })
+                                    ?? $"/Transactions/Details/{tx.TransactionId}";
+
+                bool alreadyAlerted = existingAlertsToday.Any(a =>
+                    a.RetailId == tx.RetailId && a.ActionUrl == detailsUrl);
+
+                if (alreadyAlerted) continue;
+
+                string storeName = tx.Retail?.RetailName ?? "SmartScan Retail";
+                string customerName = tx.Customer!.FullName;
+
+                _context.SecurityAlerts.Add(new SecurityAlert
+                {
+                    AlertTypeId = 11,
+                    Description = $"Upcoming Due Date at {storeName}: {customerName}'s store credit balance of ₱{tx.TotalAmount:N2} (Receipt #{tx.ReceiptNumber}) is due tomorrow ({tomorrow:MMM dd, yyyy}).",
+                    CreatedAt = phNow,
+                    RetailId = tx.RetailId,
+                    ActionUrl = detailsUrl
+                });
+
+                addedAny = true;
+            }
+
+            if (addedAny)
+            {
+                await _context.SaveChangesAsync();
+            }
         }
     }
 

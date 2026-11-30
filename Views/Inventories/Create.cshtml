@@ -144,6 +144,15 @@
                         <span asp-validation-for="Stock" class="text-danger small mt-1 d-block"></span>
                     </div>
 
+                    <!-- Expiration Date -->
+                    <div class="form-group mb-3">
+                        <label asp-for="ExpirationDate" class="control-label fw-semibold mb-1" style="color: #1162a3;">Expiration Date (Optional)</label>
+                        <input asp-for="ExpirationDate"
+                               type="date"
+                               class="form-control rounded-3 shadow-sm" />
+                        <span asp-validation-for="ExpirationDate" class="text-danger small mt-1 d-block"></span>
+                    </div>
+
                     <!-- Visual Selected Product Preview Card -->
                     <div class="card border rounded-3 p-3 bg-light shadow-sm mt-2 mt-lg-auto" id="selectedProductCard">
                         <div class="d-flex align-items-center gap-3">

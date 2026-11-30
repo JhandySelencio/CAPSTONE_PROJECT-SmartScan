@@ -1,12 +1,13 @@
 ﻿using System.Security.Claims;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using SmartScan.Data;
+using SmartScan.Models;
 using SmartScan.Models.ViewModels;
-using Microsoft.AspNetCore.Http;
 
 namespace SmartScan.Controllers
 {
@@ -41,6 +42,9 @@ namespace SmartScan.Controllers
 
             // List of store IDs accessible to the current user
             var userRetailIds = await userStoresQuery.Select(r => r.RetailId).ToListAsync();
+
+            // Check for store credit transactions due tomorrow across all stores owned/managed by this Admin
+            await CheckAndCreateUpcomingDueDateAlertsAsync(userRetailIds);
 
             // Calculate KPIs for Store Outlets (unaffected by search)
             vm.TotalRetailCount = await userStoresQuery.CountAsync();
@@ -319,6 +323,73 @@ namespace SmartScan.Controllers
             }
 
             return RedirectToAction(nameof(UserManagement));
+        }
+
+        private async Task CheckAndCreateUpcomingDueDateAlertsAsync(IEnumerable<int> retailIds)
+        {
+            var targetRetailIds = retailIds.Distinct().ToList();
+            if (!targetRetailIds.Any()) return;
+
+            DateTime phNow = DateTime.UtcNow.AddHours(8);
+            DateOnly tomorrow = DateOnly.FromDateTime(phNow.AddDays(1));
+            DateTime todayStart = phNow.Date;
+
+            // Find all unpaid Store Credit transactions (PaymentMethodId = 4, StatusId = 4) due tomorrow
+            var dueTomorrowTxs = await _context.Transactions
+                .Include(t => t.Customer)
+                .Include(t => t.Retail)
+                .Where(t => targetRetailIds.Contains(t.RetailId)
+                         && t.PaymentMethodId == 4
+                         && t.StatusId == 4
+                         && t.CustomerId != null
+                         && t.Customer != null
+                         && t.Customer.RetailId == t.RetailId
+                         && t.DueDate == tomorrow)
+                .ToListAsync();
+
+            if (!dueTomorrowTxs.Any()) return;
+
+            // Fetch today's existing Type 11 alerts for these stores to avoid duplicates on page refresh
+            var existingAlertsToday = await _context.SecurityAlerts
+                .AsNoTracking()
+                .Where(a => a.AlertTypeId == 11
+                         && a.RetailId.HasValue
+                         && targetRetailIds.Contains(a.RetailId.Value)
+                         && a.CreatedAt >= todayStart)
+                .Select(a => new { a.RetailId, a.ActionUrl })
+                .ToListAsync();
+
+            bool addedAny = false;
+
+            foreach (var tx in dueTomorrowTxs)
+            {
+                string detailsUrl = Url.Action("Details", "Transactions", new { id = tx.TransactionId })
+                                    ?? $"/Transactions/Details/{tx.TransactionId}";
+
+                bool alreadyAlerted = existingAlertsToday.Any(a =>
+                    a.RetailId == tx.RetailId && a.ActionUrl == detailsUrl);
+
+                if (alreadyAlerted) continue;
+
+                string storeName = tx.Retail?.RetailName ?? "SmartScan Retail";
+                string customerName = tx.Customer!.FullName;
+
+                _context.SecurityAlerts.Add(new SecurityAlert
+                {
+                    AlertTypeId = 11,
+                    Description = $"Upcoming Due Date at {storeName}: {customerName}'s store credit balance of ₱{tx.TotalAmount:N2} (Receipt #{tx.ReceiptNumber}) is due tomorrow ({tomorrow:MMM dd, yyyy}).",
+                    CreatedAt = phNow,
+                    RetailId = tx.RetailId,
+                    ActionUrl = detailsUrl
+                });
+
+                addedAny = true;
+            }
+
+            if (addedAny)
+            {
+                await _context.SaveChangesAsync();
+            }
         }
     }
 }

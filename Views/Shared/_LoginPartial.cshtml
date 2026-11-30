@@ -75,14 +75,14 @@
         // Filter out alerts where the description contains the current user's username
         if (!string.IsNullOrEmpty(currentUserName))
         {
-            alertsQuery = alertsQuery.Where(a => !a.Description.Contains(currentUserName));
+            alertsQuery = alertsQuery.Where(a => a.AlertTypeId == 10 || !a.Description.Contains(currentUserName));
         }
 
         // Role-Based Filtering
         if (isCashier && !isAdmin)
         {
-            // Cashiers only see: 4 (Low Stock), 5 (Depleted), 6 (Anomaly)
-            var allowedTypes = new List<int> { 4, 5, 6 };
+            // Cashiers only see: 4 (Low Stock), 5 (Depleted), 6 (Anomaly), 10(Debt Payed), 11(Debt Inform)
+            var allowedTypes = new List<int> { 4, 5, 6, 10, 11 };
             alertsQuery = alertsQuery.Where(a => allowedTypes.Contains(a.AlertTypeId));
         }
 

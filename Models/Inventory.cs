@@ -24,8 +24,12 @@ public partial class Inventory
 
     public int RetailId { get; set; }
 
+    [DataType(DataType.Date)]
+    public DateOnly? ExpirationDate { get; set; }
+
     [ValidateNever]
     public virtual Product Product { get; set; } = null!;
     [ValidateNever]
     public virtual Retail Retail { get; set; } = null!;
+
 }

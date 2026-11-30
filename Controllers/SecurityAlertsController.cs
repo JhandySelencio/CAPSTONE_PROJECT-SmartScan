@@ -55,13 +55,13 @@ namespace SmartScan.Controllers
 
             if (!string.IsNullOrEmpty(currentUserName))
             {
-                alertsQuery = alertsQuery.Where(a => !a.Description.Contains(currentUserName));
+                alertsQuery = alertsQuery.Where(a => a.AlertTypeId == 10 || !a.Description.Contains(currentUserName));
             }
 
             // Restrict Cashiers to Low Stock (4), Depleted (5), and Anomaly (6)
             if (isCashierOnly)
             {
-                var allowedTypes = new List<int> { 4, 5, 6 };
+                var allowedTypes = new List<int> { 4, 5, 6, 10 };
                 alertsQuery = alertsQuery.Where(a => allowedTypes.Contains(a.AlertTypeId));
             }
 
@@ -127,13 +127,13 @@ namespace SmartScan.Controllers
 
             if (!string.IsNullOrEmpty(currentUserName))
             {
-                alertsQuery = alertsQuery.Where(a => !a.Description.Contains(currentUserName));
+                alertsQuery = alertsQuery.Where(a => a.AlertTypeId == 10 || !a.Description.Contains(currentUserName));
             }
 
             bool restrictActionUrl = isCashier && !isAdmin;
             if (restrictActionUrl)
             {
-                var allowedTypes = new List<int> { 4, 5, 6 };
+                var allowedTypes = new List<int> { 4, 5, 6, 10 };
                 alertsQuery = alertsQuery.Where(a => allowedTypes.Contains(a.AlertTypeId));
             }
 
@@ -147,7 +147,7 @@ namespace SmartScan.Controllers
                     storeName = a.Retail != null ? a.Retail.RetailName : "System",
                     description = a.Description,
                     // Prevent Cashiers from navigating to Admin-only pages like /Inventories/Index
-                    actionUrl = (restrictActionUrl || string.IsNullOrEmpty(a.ActionUrl)) ? "#" : a.ActionUrl,
+                    actionUrl = isCashierOnly ? "#" : (string.IsNullOrWhiteSpace(a.ActionUrl) ? "#" : a.ActionUrl),
                     timeString = a.CreatedAt.ToString("o")
                 })
                 .ToListAsync();
@@ -175,12 +175,12 @@ namespace SmartScan.Controllers
 
             if (!string.IsNullOrEmpty(currentUserName))
             {
-                alertsQuery = alertsQuery.Where(a => !a.Description.Contains(currentUserName));
+                alertsQuery = alertsQuery.Where(a => a.AlertTypeId == 10 || !a.Description.Contains(currentUserName));
             }
 
             if (isCashier && !isAdmin)
             {
-                var allowedTypes = new List<int> { 4, 5, 6 };
+                var allowedTypes = new List<int> { 4, 5, 6, 10, 11 };
                 alertsQuery = alertsQuery.Where(a => allowedTypes.Contains(a.AlertTypeId));
             }
 

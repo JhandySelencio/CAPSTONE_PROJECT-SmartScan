@@ -111,7 +111,7 @@ public class InventoriesController : Controller
     // For more details, see http://go.microsoft.com/fwlink/?LinkId=317598.
     [HttpPost]
     [ValidateAntiForgeryToken]
-    public async Task<IActionResult> Create([Bind("ProductId,LocalPrice,Stock,RetailId")] Inventory inventory)
+    public async Task<IActionResult> Create([Bind("ProductId,LocalPrice,Stock,RetailId,ExpirationDate")] Inventory inventory)
     {
         ModelState.Remove("Product");
         ModelState.Remove("Retail");
@@ -171,7 +171,7 @@ public class InventoriesController : Controller
     // For more details, see http://go.microsoft.com/fwlink/?LinkId=317598.
     [HttpPost]
     [ValidateAntiForgeryToken]
-    public async Task<IActionResult> Edit(int? inventoryid, [Bind("InventoryId,ProductId,LocalPrice,Stock,RetailId")] Inventory inventory)
+    public async Task<IActionResult> Edit(int? inventoryid, [Bind("InventoryId,ProductId,LocalPrice,Stock,RetailId,ExpirationDate")] Inventory inventory)
     {
         if (inventoryid != inventory.InventoryId)
         {
@@ -196,6 +196,7 @@ public class InventoriesController : Controller
             {
                 updInv.LocalPrice = inventory.LocalPrice;
                 updInv.Stock = inventory.Stock;
+                updInv.ExpirationDate = inventory.ExpirationDate;
 
                 string currentUsername = User.Identity?.Name ?? "An admin";
                 string productName = updInv.Product?.ProductName ?? "A product";
